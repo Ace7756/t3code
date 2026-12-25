@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { parseCliArgs, tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -1060,6 +1061,9 @@ export function claudeLaunchArgPluginDirectories(launchArgs?: string): ReadonlyA
   return directories;
 }
 
+const isDescriptorLimit = ({ reason: { cause } }: PlatformError.PlatformError) =>
+  cause instanceof Error && "code" in cause && cause.code === "EMFILE";
+
 /** First name wins: managed skills, then user skills, then project skills. */
 export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* (
   config: Pick<ClaudeSettings, "homePath"> & Partial<Pick<ClaudeSettings, "launchArgs">>,
@@ -1141,36 +1145,43 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
           Effect.orElseSucceed((): ReadonlyArray<string> => []),
         );
 
+    if (entries.length === 0) continue;
+
+    // Loaded before the reads: with few file descriptors left, they could make the import fail.
+    const { parse } = yield* Effect.promise(() => import("yaml"));
+    const readSkill = (entry: string) => {
+      const skillPath = singleSkill
+        ? path.join(root.directory, "SKILL.md")
+        : path.join(root.directory, entry, "SKILL.md");
+      return fileSystem.readFileString(skillPath).pipe(
+        Effect.map((contents) => {
+          const match = FRONTMATTER_PATTERN.exec(contents);
+          // Copied because a substring, such as the description, keeps the whole file in memory.
+          const frontmatter: SkillFrontmatter = match
+            ? parseSkillFrontmatter(Buffer.from(match[1] ?? "").toString(), parse)
+            : { kind: "missing" };
+          return { entry, skillPath, frontmatter };
+        }),
+      );
+    };
     // Results keep the sorted order, which decides which skill wins a name clash.
-    const skillFiles = yield* Effect.forEach(
+    const results = yield* Effect.forEach(
       [...entries].sort(),
-      (entry) => {
-        const skillPath = singleSkill
-          ? path.join(root.directory, "SKILL.md")
-          : path.join(root.directory, entry, "SKILL.md");
-        return fileSystem.readFileString(skillPath).pipe(
-          Effect.orElseSucceed(() => undefined),
-          Effect.map((contents) => ({ entry, skillPath, contents })),
-        );
-      },
-      { concurrency: 16 },
+      (entry) =>
+        readSkill(entry).pipe(
+          Effect.catch((error) => Effect.succeed(isDescriptorLimit(error) ? entry : undefined)),
+        ),
+      { concurrency: 4 },
     );
 
-    for (const { entry, skillPath, contents } of skillFiles) {
-      if (contents === undefined) {
-        continue;
-      }
-
-      const frontmatterMatch = FRONTMATTER_PATTERN.exec(contents);
-      const frontmatter: SkillFrontmatter = frontmatterMatch
-        ? parseSkillFrontmatter(
-            frontmatterMatch[1] ?? "",
-            (yield* Effect.promise(() => import("yaml"))).parse,
-          )
-        : { kind: "missing" };
-      if (frontmatter.kind === "malformed") {
-        continue;
-      }
+    for (const result of results) {
+      // Parallel reads can use up the file descriptors, so read those entries again one at a time.
+      const skillFile =
+        typeof result === "string"
+          ? yield* readSkill(result).pipe(Effect.orElseSucceed(() => undefined))
+          : result;
+      if (skillFile === undefined || skillFile.frontmatter.kind === "malformed") continue;
+      const { entry, skillPath, frontmatter } = skillFile;
 
       const directoryName = entry.trim();
       if (!directoryName) continue;

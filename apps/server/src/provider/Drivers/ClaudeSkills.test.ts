@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { discoverClaudeSkills as discoverSkills } from "./ClaudeSkills.ts";
@@ -799,6 +800,57 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
               ? read.pipe(Effect.ensuring(Deferred.succeed(secondRead, undefined)))
               : read;
           },
+        }),
+      );
+
+      assert.deepEqual(
+        skills.map(({ name, description }) => ({ name, description })),
+        [
+          { name: "plugin:same-name", description: "First." },
+          { name: "plugin:valid", description: undefined },
+        ],
+      );
+    }),
+  );
+
+  it.effect("rereads skills that ran out of file descriptors without losing precedence", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+      const plugin = path.join(tempDir, "plugin");
+      const skillsDir = path.join(plugin, "skills");
+      // Both folders are advertised as `plugin:same-name`; the first in sorted order wins.
+      yield* writeSkill(skillsDir, "same-name", "---\ndescription: First.\n---\n");
+      yield* writeSkill(skillsDir, "same.name", "---\ndescription: Second.\n---\n");
+      yield* writeSkill(skillsDir, "exhausted", "# Every read fails");
+      yield* writeSkill(skillsDir, "valid", "# Valid");
+
+      const failuresLeft = new Map([
+        [path.join(skillsDir, "same-name", "SKILL.md"), 1],
+        [path.join(skillsDir, "exhausted", "SKILL.md"), Number.POSITIVE_INFINITY],
+      ]);
+      const skills = yield* discoverClaudeSkills({
+        homePath: path.join(tempDir, "claude-home"),
+        launchArgs: `--plugin-dir ${plugin}`,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (file, encoding) =>
+            Effect.suspend(() => {
+              const left = failuresLeft.get(file) ?? 0;
+              if (left === 0) return fs.readFileString(file, encoding);
+              failuresLeft.set(file, left - 1);
+              return Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "readFile",
+                  pathOrDescriptor: file,
+                  cause: Object.assign(new Error("too many open files"), { code: "EMFILE" }),
+                }),
+              );
+            }),
         }),
       );
 
