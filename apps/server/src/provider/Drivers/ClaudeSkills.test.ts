@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -764,6 +765,49 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
           PROGRAMDATA: programData,
         }),
         managedSkills,
+      );
+    }),
+  );
+
+  it.effect("keeps sorted precedence when reads finish out of order and some files fail", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+      const plugin = path.join(tempDir, "plugin");
+      const skillsDir = path.join(plugin, "skills");
+      // Both folders are advertised as `plugin:same-name`; the first in sorted order wins.
+      yield* writeSkill(skillsDir, "same-name", "---\ndescription: First.\n---\n");
+      yield* writeSkill(skillsDir, "same.name", "---\ndescription: Second.\n---\n");
+      yield* writeSkill(skillsDir, "malformed", "---\nnot a mapping\n---\n");
+      yield* writeSkill(skillsDir, "valid", "# Valid");
+      yield* fs.makeDirectory(path.join(skillsDir, "unreadable", "SKILL.md"), { recursive: true });
+
+      const secondRead = yield* Deferred.make<void>();
+      const skills = yield* discoverClaudeSkills({
+        homePath: path.join(tempDir, "claude-home"),
+        launchArgs: `--plugin-dir ${plugin}`,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readFileString: (file, encoding) => {
+            const read = fs.readFileString(file, encoding);
+            if (file === path.join(skillsDir, "same-name", "SKILL.md")) {
+              return Deferred.await(secondRead).pipe(Effect.andThen(read));
+            }
+            return file === path.join(skillsDir, "same.name", "SKILL.md")
+              ? read.pipe(Effect.ensuring(Deferred.succeed(secondRead, undefined)))
+              : read;
+          },
+        }),
+      );
+
+      assert.deepEqual(
+        skills.map(({ name, description }) => ({ name, description })),
+        [
+          { name: "plugin:same-name", description: "First." },
+          { name: "plugin:valid", description: undefined },
+        ],
       );
     }),
   );

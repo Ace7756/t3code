@@ -1141,13 +1141,22 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
           Effect.orElseSucceed((): ReadonlyArray<string> => []),
         );
 
-    for (const entry of [...entries].sort()) {
-      const skillPath = singleSkill
-        ? path.join(root.directory, "SKILL.md")
-        : path.join(root.directory, entry, "SKILL.md");
-      const contents = yield* fileSystem
-        .readFileString(skillPath)
-        .pipe(Effect.orElseSucceed(() => undefined));
+    // Results keep the sorted order, which decides which skill wins a name clash.
+    const skillFiles = yield* Effect.forEach(
+      [...entries].sort(),
+      (entry) => {
+        const skillPath = singleSkill
+          ? path.join(root.directory, "SKILL.md")
+          : path.join(root.directory, entry, "SKILL.md");
+        return fileSystem.readFileString(skillPath).pipe(
+          Effect.orElseSucceed(() => undefined),
+          Effect.map((contents) => ({ entry, skillPath, contents })),
+        );
+      },
+      { concurrency: 16 },
+    );
+
+    for (const { entry, skillPath, contents } of skillFiles) {
       if (contents === undefined) {
         continue;
       }
