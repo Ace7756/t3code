@@ -769,29 +769,6 @@ export interface ProjectionRecordFilter {
   };
 }
 
-// A handoff without its body, which is megabytes on a long thread. The window index stores this
-// exact expression, so reading it never reads the row.
-const CONTEXT_HANDOFF_RECORD = `CASE WHEN json_valid(payload_json) THEN json_replace(
-  json_remove(payload_json, '$.history', '$.delivery.omittedItemIds', '$.delivery.runId'),
-  '$.summaryText', '', '$.delivery.itemIds', json('[]')
-) END`;
-
-// This thread's own history, already taken by a native session the run does not use. A fresh
-// session starts from a new summary, so no turn delivers it or checks its coverage again.
-const isSpentHandoff = (
-  handoff: OrchestrationV2ContextHandoff,
-  runId: RunId,
-  providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
-  nativeThreadId: string | null | undefined,
-) =>
-  handoff.delivery !== undefined &&
-  handoff.delivery.status !== "pending" &&
-  handoff.delivery.nativeThreadId !== nativeThreadId &&
-  handoff.targetRunId !== runId &&
-  handoff.strategy !== "manual_context" &&
-  handoff.fromProviderThreadIds.length > 0 &&
-  handoff.fromProviderThreadIds.every((id) => providerThreads.some((thread) => thread.id === id));
-
 // A fork inherits its source's history before it has messages of its own,
 // unless a portable handoff's budget left none of that history to deliver.
 const inheritsForkConversation = ({
@@ -6984,8 +6961,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE thread_id = ${threadId} ORDER BY rowid ASC
               `
                 : sql<PayloadRow>`
-                -- projectContextHandoffForWire drops the bodies.
-                SELECT ${sql.literal(CONTEXT_HANDOFF_RECORD)} AS payload_json
+                -- The bodies are megabytes on a long thread, and projectContextHandoffForWire drops
+                -- them. The index stores this exact expression, so the rows are never read.
+                SELECT CASE WHEN json_valid(payload_json) THEN json_replace(
+                  json_remove(payload_json, '$.history', '$.delivery.omittedItemIds', '$.delivery.runId'),
+                  '$.summaryText', '', '$.delivery.itemIds', json('[]')
+                ) END AS payload_json
                 FROM orchestration_v2_projection_context_handoffs AS handoff
                   INDEXED BY orchestration_v2_projection_context_handoffs_window_idx
                 WHERE handoff.thread_id = ${threadId}
@@ -8360,10 +8341,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT payload_json FROM orchestration_v2_projection_checkpoint_scopes
               WHERE thread_id = ${threadId} AND scope_id IN ${sql.in(nodes.flatMap((node) => (node.checkpointScopeId === null ? [] : [node.checkpointScopeId])))} ORDER BY ordinal_within_parent ASC, scope_id ASC
             `.pipe(Effect.flatMap(decodeRows(decodeCheckpointScopePayload, threadId)));
-            const handoffRecords = yield* sql<PayloadRow>`
-              SELECT ${sql.literal(CONTEXT_HANDOFF_RECORD)} AS payload_json
-              FROM orchestration_v2_projection_context_handoffs
-                INDEXED BY orchestration_v2_projection_context_handoffs_window_idx
+            const contextHandoffs = yield* sql<PayloadRow>`
+              SELECT payload_json FROM orchestration_v2_projection_context_handoffs
               WHERE thread_id = ${threadId} ORDER BY rowid ASC
             `.pipe(Effect.flatMap(decodeRows(decodeContextHandoffPayload, threadId)));
             // The fork into this thread and the transfers its handoffs came from, not the thousands of delegated results.
@@ -8388,29 +8367,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             `;
             const providerThread = providerThreads.find(
               (candidate) => candidate.id === current?.provider_thread_id,
-            );
-            // A turn holds this context until its background work ends, so load only usable bodies.
-            const usableHandoffIds = handoffRecords
-              .filter(
-                (handoff) =>
-                  !isSpentHandoff(
-                    handoff,
-                    runId,
-                    providerThreads,
-                    providerThread?.nativeThreadRef?.nativeId,
-                  ),
-              )
-              .map((handoff) => handoff.id);
-            const usableHandoffs = new Map(
-              (yield* sql<PayloadRow>`
-                SELECT payload_json FROM orchestration_v2_projection_context_handoffs
-                WHERE context_handoff_id IN (SELECT value FROM json_each(${encodeIdList(usableHandoffIds)}))
-              `.pipe(Effect.flatMap(decodeRows(decodeContextHandoffPayload, threadId)))).map(
-                (handoff) => [handoff.id, handoff],
-              ),
-            );
-            const contextHandoffs = handoffRecords.map(
-              (handoff) => usableHandoffs.get(handoff.id) ?? handoff,
             );
             const recent = yield* turnStartRecords(
               threadId,

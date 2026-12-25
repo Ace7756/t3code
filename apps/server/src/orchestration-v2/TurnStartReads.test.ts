@@ -1,13 +1,10 @@
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
-  ContextHandoffId,
-  ContextTransferId,
   NodeId,
   EventId,
   MessageId,
   ProjectId,
-  ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -15,10 +12,9 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
-  OrchestrationV2ContextHandoff,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -690,159 +686,4 @@ it.effect(
 
       assert.strictEqual(again.runs[0], first.runs[0]);
     }).pipe(Effect.provide(layerDatabase)),
-);
-
-it.effect("a turn start loads only the handoff history it can still use", () =>
-  Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    const now = yield* DateTime.now;
-    const instanceId = ProviderInstanceId.make("codex");
-    const threadId = ThreadId.make("thread:handoff-bodies");
-    const runId = RunId.make("run:handoff-bodies");
-    const providerThreadId = ProviderThreadId.make("provider-thread:handoff-bodies");
-    const base = { threadId, occurredAt: now };
-    yield* store.apply({
-      ...base,
-      id: EventId.make("event:handoff-bodies:thread"),
-      type: "thread.created",
-      payload: {
-        id: threadId,
-        projectId: ProjectId.make("project:handoff-bodies"),
-        title: "Handoffs",
-        providerInstanceId: instanceId,
-        modelSelection: { instanceId, model: "test" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        activeProviderThreadId: providerThreadId,
-        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-        forkedFrom: null,
-        createdBy: "user",
-        creationSource: "web",
-        createdAt: now,
-        updatedAt: now,
-        archivedAt: null,
-        settledOverride: null,
-        settledAt: null,
-        lastVisitedAt: null,
-        deletedAt: null,
-      },
-    });
-    yield* store.apply({
-      ...base,
-      id: EventId.make("event:handoff-bodies:provider-thread"),
-      type: "provider-thread.updated",
-      payload: {
-        id: providerThreadId,
-        driver: ProviderDriverKind.make("codex"),
-        providerInstanceId: instanceId,
-        providerSessionId: null,
-        appThreadId: threadId,
-        ownerNodeId: null,
-        nativeThreadRef: {
-          driver: ProviderDriverKind.make("codex"),
-          nativeId: "native:current",
-          strength: "strong",
-        },
-        nativeConversationHeadRef: null,
-        status: "idle",
-        firstRunOrdinal: 1,
-        lastRunOrdinal: 9,
-        handoffIds: [],
-        forkedFrom: null,
-        createdAt: now,
-        updatedAt: now,
-      },
-    });
-    yield* store.apply({
-      ...base,
-      id: EventId.make("event:handoff-bodies:run"),
-      type: "run.updated",
-      runId,
-      payload: {
-        id: runId,
-        threadId,
-        ordinal: 9,
-        providerInstanceId: instanceId,
-        modelSelection: { instanceId, model: "test" },
-        providerThreadId,
-        userMessageId: MessageId.make("message:handoff-bodies"),
-        rootNodeId: NodeId.make("root:handoff-bodies"),
-        activeAttemptId: null,
-        status: "starting",
-        requestedAt: now,
-        startedAt: null,
-        completedAt: null,
-        checkpointId: null,
-        contextHandoffId: null,
-      },
-    });
-    const putHandoff = Effect.fn(function* (
-      name: string,
-      nativeThreadId: string | null,
-      overrides: Partial<OrchestrationV2ContextHandoff> = {},
-    ) {
-      const itemId = TurnItemId.make(`item:${name}`);
-      const handoff: OrchestrationV2ContextHandoff = {
-        id: ContextHandoffId.make(name),
-        transferId: null,
-        threadId,
-        targetRunId: RunId.make("run:earlier"),
-        fromProviderThreadIds: [providerThreadId],
-        toProviderThreadId: providerThreadId,
-        coveredRunOrdinals: { from: 1, to: 1 },
-        strategy: "full_thread_summary",
-        status: "ready",
-        summaryMessageId: null,
-        summaryText: `Summary ${name}`,
-        history: {
-          messages: [],
-          coverage: "Earlier runs",
-          omittedItems: 1,
-          omittedItemIds: [itemId],
-        },
-        ...(nativeThreadId === null
-          ? {}
-          : { delivery: { nativeThreadId, status: "inline", itemIds: [itemId] } }),
-        createdByProviderInstanceId: null,
-        createdAt: now,
-        updatedAt: now,
-        ...overrides,
-      };
-      yield* store.apply({
-        ...base,
-        id: EventId.make(`event:${name}`),
-        type: "context-handoff.updated",
-        payload: handoff,
-      });
-      return handoff;
-    });
-
-    const spent = yield* putHandoff("spent", "native:earlier");
-    const usable = [
-      yield* putHandoff("undelivered", null),
-      yield* putHandoff("unconfirmed", "native:earlier", {
-        delivery: { nativeThreadId: "native:earlier", status: "pending", itemIds: [] },
-      }),
-      yield* putHandoff("held-by-this-session", "native:current"),
-      yield* putHandoff("for-this-run", "native:earlier", { targetRunId: runId }),
-      yield* putHandoff("from-another-thread", "native:earlier", {
-        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:elsewhere")],
-      }),
-      yield* putHandoff("side-chat", "native:earlier", {
-        strategy: "manual_context",
-        transferId: ContextTransferId.make("transfer:side-chat"),
-      }),
-    ];
-
-    const { contextHandoffs } = yield* store.getTurnStartContext(threadId, runId);
-    assert.deepEqual(
-      contextHandoffs.map((handoff) => handoff.id),
-      [spent, ...usable].map((handoff) => handoff.id),
-    );
-    assert.deepEqual(contextHandoffs.slice(1), usable);
-    assert.isUndefined(contextHandoffs[0]?.history);
-    assert.equal(contextHandoffs[0]?.delivery?.nativeThreadId, "native:earlier");
-  }).pipe(Effect.provide(layerDatabase)),
 );
