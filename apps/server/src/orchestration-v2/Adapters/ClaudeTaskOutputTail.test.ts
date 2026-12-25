@@ -29,6 +29,7 @@ describe("tailClaudeTaskOutput", () => {
         const chunks = yield* Queue.unbounded<string>();
         yield* tailClaudeTaskOutput({
           root,
+          cwd: null,
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop: yield* Deferred.make<void>(),
@@ -57,6 +58,7 @@ describe("tailClaudeTaskOutput", () => {
         const chunks = yield* Queue.unbounded<string>();
         yield* tailClaudeTaskOutput({
           root,
+          cwd: null,
           sessionId: SESSION_ID,
           taskId: TASK_ID,
           stop: yield* Deferred.make<void>(),
@@ -72,6 +74,73 @@ describe("tailClaudeTaskOutput", () => {
         assert.isTrue(flooded.endsWith("é\nend.\n"));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("finds the folder named after the cwd without listing the others", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { root } = yield* makeTaskFile;
+      const tasks = path.join(root, "-private-tmp-my-caf--v1-2", SESSION_ID, "tasks");
+      yield* fileSystem.makeDirectory(tasks, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(tasks, `${TASK_ID}.output`), "done\n");
+      const stop = yield* Deferred.make<void>();
+      yield* Deferred.succeed(stop, undefined);
+      const chunks: Array<string> = [];
+      yield* tailClaudeTaskOutput({
+        root,
+        // macOS can hand over é as two code points; Claude composes it first.
+        cwd: "/private/tmp/my cafe\u0301/v1.2",
+        sessionId: SESSION_ID,
+        taskId: TASK_ID,
+        stop,
+        onChunk: (chunk) => Effect.sync(() => void chunks.push(chunk)),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          readDirectoryEntries: () => Effect.die("listed the temp root"),
+        }),
+      );
+      assert.deepEqual(chunks, ["done\n"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("scans past a wrong cwd guess, and ends the scan when the command stops", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { root, tasks, file } = yield* makeTaskFile;
+      yield* fileSystem.makeDirectory(tasks, { recursive: true });
+      yield* fileSystem.writeFileString(file, "done\n");
+      // Stops the command during the given check; null stops it before the tail starts.
+      const run = Effect.fnUntraced(function* (stopAtCheck: number | null) {
+        const stop = yield* Deferred.make<void>();
+        if (stopAtCheck === null) yield* Deferred.succeed(stop, undefined);
+        const chunks: Array<string> = [];
+        let checks = 0;
+        yield* tailClaudeTaskOutput({
+          root,
+          cwd: "/elsewhere",
+          sessionId: SESSION_ID,
+          taskId: TASK_ID,
+          stop,
+          onChunk: (chunk) => Effect.sync(() => void chunks.push(chunk)),
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            exists: (target) =>
+              Effect.suspend(() => {
+                checks += 1;
+                return checks === stopAtCheck
+                  ? Deferred.succeed(stop, undefined).pipe(Effect.as(false))
+                  : fileSystem.exists(target);
+              }),
+          }),
+        );
+        return { chunks, checks };
+      });
+      assert.deepEqual(yield* run(null), { chunks: ["done\n"], checks: 2 });
+      assert.deepEqual(yield* run(1), { chunks: [], checks: 1 });
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
