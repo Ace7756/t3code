@@ -13,21 +13,34 @@ const ARG_MAX_BYTES = 1024 * 1024;
 // A single-executable server resolves packages on disk only through `require`.
 const requireForFfi = NodeModule.createRequire(import.meta.url);
 
-/** Lazily loads `ffi-rs` and opens libSystem on first use; returns null if unavailable. */
-export const NativeBinding = Context.Reference<Pick<
-  typeof import("ffi-rs"),
-  "DataType" | "load"
-> | null>("t3/process/macProcessEnvironment/NativeBinding", {
-  defaultValue: () => {
-    try {
-      const loaded = requireForFfi("ffi-rs") as typeof import("ffi-rs");
-      loaded.open({ library: LIB_SYSTEM, path: "/usr/lib/libSystem.B.dylib" });
-      return loaded;
-    } catch {
-      return null;
-    }
+let ffi: typeof import("ffi-rs") | undefined;
+
+const loadFfi = () => {
+  if (ffi === undefined) {
+    const loaded = requireForFfi("ffi-rs") as typeof import("ffi-rs");
+    loaded.open({ library: LIB_SYSTEM, path: "/usr/lib/libSystem.B.dylib" });
+    ffi = loaded;
+  }
+  return ffi;
+};
+
+/**
+ * Loads `ffi-rs` and opens libSystem on first use. Reading a member throws while that fails; the
+ * next read tries again, because Effect caches this default for the life of the process.
+ */
+export const NativeBinding = Context.Reference<Pick<typeof import("ffi-rs"), "DataType" | "load">>(
+  "t3/process/macProcessEnvironment/NativeBinding",
+  {
+    defaultValue: () => ({
+      get DataType() {
+        return loadFfi().DataType;
+      },
+      get load() {
+        return loadFfi().load;
+      },
+    }),
   },
-});
+);
 
 /**
  * Each process's NUL-separated arguments and launch environment, as `ps -E` reads them. Setting
@@ -40,7 +53,6 @@ export const readMacProcessArguments = Effect.fn("process.readMacProcessArgument
   const processes = new Map<number, string>();
   if (pids.length === 0) return processes;
   const binding = yield* NativeBinding;
-  if (binding === null) return processes;
   yield* Effect.sync(() => {
     try {
       const { DataType, load } = binding;

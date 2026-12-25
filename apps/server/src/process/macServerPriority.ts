@@ -3,23 +3,17 @@ import * as Effect from "effect/Effect";
 
 import { LIB_SYSTEM, NativeBinding } from "./macProcessEnvironment.ts";
 
-// pthread.h
 const SCHED_OTHER = 1;
-/** The base priority of a user-interactive thread, which the desktop app's windows run at. */
 const USER_INTERACTIVE_PRIORITY = 47;
 
-/**
- * Raises the event loop's thread above the agents it hosts, which macOS otherwise runs at the same
- * priority (31). Threads and processes it starts keep the default. Lowering the agents with `nice`
- * has no effect: macOS does not apply it to a thread's priority. Best effort, never fails.
- */
+/** Gives the macOS server event loop priority over the agents it hosts; `nice` on them does not. */
 export const raiseMacServerPriority = Effect.gen(function* () {
   if ((yield* HostProcess.Platform) !== "darwin") return;
   const binding = yield* NativeBinding;
-  if (binding === null) return;
-  const { DataType, load } = binding;
   const raised = yield* Effect.sync(() => {
     try {
+      const { DataType, load } = binding;
+      // pthread_t is a 64-bit opaque pointer on both supported macOS architectures.
       const thread = load({
         library: LIB_SYSTEM,
         funcName: "pthread_self",
@@ -27,19 +21,22 @@ export const raiseMacServerPriority = Effect.gen(function* () {
         paramsType: [],
         paramsValue: [],
       });
-      // struct sched_param: the priority, then four reserved bytes.
+      // Darwin sched_param contains a 32-bit priority and four opaque bytes.
       const param = Buffer.alloc(8);
       param.writeInt32LE(USER_INTERACTIVE_PRIORITY);
-      return load({
-        library: LIB_SYSTEM,
-        funcName: "pthread_setschedparam",
-        retType: DataType.I32,
-        paramsType: [DataType.BigInt, DataType.I32, DataType.U8Array],
-        paramsValue: [thread, SCHED_OTHER, param],
-      });
+      return (
+        load({
+          library: LIB_SYSTEM,
+          funcName: "pthread_setschedparam",
+          retType: DataType.I32,
+          paramsType: [DataType.BigInt, DataType.I32, DataType.U8Array],
+          paramsValue: [thread, SCHED_OTHER, param],
+        }) === 0
+      );
     } catch {
-      return undefined;
+      // ffi-rs did not load or could not resolve a symbol.
+      return false;
     }
   });
-  if (raised !== 0) yield* Effect.logDebug("Could not raise the server's scheduling priority");
+  if (!raised) yield* Effect.logDebug("Could not raise the server's scheduling priority");
 }).pipe(Effect.withSpan("raiseMacServerPriority"));

@@ -1457,7 +1457,15 @@ effectIt.effect("finds an agent's macOS server whose process.title hides its env
     const scanner = yield* PortScanner.PortDiscovery;
     // Without this the idle release closes the session and kills the server with it.
     expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
-  }).pipe(Effect.provide(layer), Effect.provideService(MacProcessEnvironment.NativeBinding, null));
+  }).pipe(
+    Effect.provide(layer),
+    Effect.provideService(MacProcessEnvironment.NativeBinding, {
+      DataType: FfiRs.DataType,
+      load: () => {
+        throw new Error("unavailable");
+      },
+    }),
+  );
 });
 
 effectIt.effect("finds a renamed macOS server that was reparented to launchd", () => {
