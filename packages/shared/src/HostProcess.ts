@@ -215,6 +215,11 @@ export const TotalMemoryBytes = Context.Reference<() => number>(
   },
 );
 
+export const AvailableParallelism = Context.Reference<number>(
+  "@t3tools/shared/HostProcess/AvailableParallelism",
+  { defaultValue: () => NodeOS.availableParallelism() },
+);
+
 export const UserId = Context.Reference<number | undefined>("@t3tools/shared/HostProcess/UserId", {
   defaultValue: () => process.getuid?.(),
 });

@@ -5,10 +5,16 @@ import { LIB_SYSTEM, NativeBinding } from "./macProcessEnvironment.ts";
 
 const SCHED_OTHER = 1;
 const USER_INTERACTIVE_PRIORITY = 47;
+/**
+ * macOS stops lowering a busy thread's priority once it is above the default, so a stuck event
+ * loop keeps a whole core. Require enough cores that the rest of the machine can spare one.
+ */
+const MIN_CORES = 12;
 
 /** Gives the macOS server event loop priority over the agents it hosts; `nice` on them does not. */
 export const raiseMacServerPriority = Effect.gen(function* () {
   if ((yield* HostProcess.Platform) !== "darwin") return;
+  if ((yield* HostProcess.AvailableParallelism) < MIN_CORES) return;
   const binding = yield* NativeBinding;
   const raised = yield* Effect.sync(() => {
     try {

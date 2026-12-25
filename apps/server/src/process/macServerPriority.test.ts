@@ -9,7 +9,7 @@ import { vi } from "vite-plus/test";
 import { LIB_SYSTEM, NativeBinding } from "./macProcessEnvironment.ts";
 import { raiseMacServerPriority } from "./macServerPriority.ts";
 
-const threadPriority = Effect.map(NativeBinding, ({ load }) => {
+const currentThread = Effect.map(NativeBinding, ({ load }) => {
   const thread = load({
     library: LIB_SYSTEM,
     funcName: "pthread_self",
@@ -17,30 +17,53 @@ const threadPriority = Effect.map(NativeBinding, ({ load }) => {
     paramsType: [],
     paramsValue: [],
   });
+  const policy = Buffer.alloc(4);
   const param = Buffer.alloc(8);
-  load({
-    library: LIB_SYSTEM,
-    funcName: "pthread_getschedparam",
-    retType: DataType.I32,
-    paramsType: [DataType.BigInt, DataType.U8Array, DataType.U8Array],
-    paramsValue: [thread, Buffer.alloc(4), param],
-  });
-  return param.readInt32LE();
+  const readPriority = () => {
+    load({
+      library: LIB_SYSTEM,
+      funcName: "pthread_getschedparam",
+      retType: DataType.I32,
+      paramsType: [DataType.BigInt, DataType.U8Array, DataType.U8Array],
+      paramsValue: [thread, policy, param],
+    });
+    return param.readInt32LE();
+  };
+  const setPriority = (priority: number) => {
+    param.writeInt32LE(priority);
+    load({
+      library: LIB_SYSTEM,
+      funcName: "pthread_setschedparam",
+      retType: DataType.I32,
+      paramsType: [DataType.BigInt, DataType.I32, DataType.U8Array],
+      paramsValue: [thread, policy.readInt32LE(), param],
+    });
+  };
+  return { readPriority, setPriority };
 });
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
-  "raises the calling thread, also after a failed ffi-rs load",
+  "raises the calling thread given enough cores, also after a failed ffi-rs load",
   () =>
     Effect.gen(function* () {
       const loader = NodeModule.Module as unknown as { _load: (request: string) => unknown };
       const failedLoad = vi.spyOn(loader, "_load").mockImplementationOnce(() => {
         throw new Error("dlopen failed");
       });
-      yield* raiseMacServerPriority;
+      const raise = (cores: number) =>
+        raiseMacServerPriority.pipe(Effect.provideService(HostProcess.AvailableParallelism, cores));
+      yield* raise(12);
       assert.strictEqual(failedLoad.mock.results[0]?.type, "throw");
       failedLoad.mockRestore();
-      assert.strictEqual(yield* threadPriority, 31);
-      yield* raiseMacServerPriority;
-      assert.strictEqual(yield* threadPriority, 47);
+
+      const { readPriority, setPriority } = yield* currentThread;
+      const original = readPriority();
+      // The worker thread outlives this test.
+      yield* Effect.addFinalizer(() => Effect.sync(() => setPriority(original)));
+      assert.strictEqual(original, 31);
+      yield* raise(11);
+      assert.strictEqual(readPriority(), 31);
+      yield* raise(12);
+      assert.strictEqual(readPriority(), 47);
     }),
 );
