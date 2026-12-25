@@ -1062,7 +1062,7 @@ export function claudeLaunchArgPluginDirectories(launchArgs?: string): ReadonlyA
 }
 
 const isDescriptorLimit = ({ reason: { cause } }: PlatformError.PlatformError) =>
-  cause instanceof Error && "code" in cause && cause.code === "EMFILE";
+  cause instanceof Error && "code" in cause && (cause.code === "EMFILE" || cause.code === "ENFILE");
 
 /** First name wins: managed skills, then user skills, then project skills. */
 export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* (
@@ -1145,22 +1145,19 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
           Effect.orElseSucceed((): ReadonlyArray<string> => []),
         );
 
-    if (entries.length === 0) continue;
-
-    // Loaded before the reads: with few file descriptors left, they could make the import fail.
-    const { parse } = yield* Effect.promise(() => import("yaml"));
     const readSkill = (entry: string) => {
       const skillPath = singleSkill
         ? path.join(root.directory, "SKILL.md")
         : path.join(root.directory, entry, "SKILL.md");
       return fileSystem.readFileString(skillPath).pipe(
         Effect.map((contents) => {
-          const match = FRONTMATTER_PATTERN.exec(contents);
+          const yaml = FRONTMATTER_PATTERN.exec(contents)?.[1];
           // Copied because a substring, such as the description, keeps the whole file in memory.
-          const frontmatter: SkillFrontmatter = match
-            ? parseSkillFrontmatter(Buffer.from(match[1] ?? "").toString(), parse)
-            : { kind: "missing" };
-          return { entry, skillPath, frontmatter };
+          return {
+            entry,
+            skillPath,
+            yaml: yaml && Buffer.from(yaml, "utf16le").toString("utf16le"),
+          };
         }),
       );
     };
@@ -1180,8 +1177,16 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
         typeof result === "string"
           ? yield* readSkill(result).pipe(Effect.orElseSucceed(() => undefined))
           : result;
-      if (skillFile === undefined || skillFile.frontmatter.kind === "malformed") continue;
-      const { entry, skillPath, frontmatter } = skillFile;
+      if (skillFile === undefined) continue;
+      const { entry, skillPath, yaml } = skillFile;
+
+      const frontmatter: SkillFrontmatter =
+        yaml === undefined
+          ? { kind: "missing" }
+          : parseSkillFrontmatter(yaml, (yield* Effect.promise(() => import("yaml"))).parse);
+      if (frontmatter.kind === "malformed") {
+        continue;
+      }
 
       const directoryName = entry.trim();
       if (!directoryName) continue;

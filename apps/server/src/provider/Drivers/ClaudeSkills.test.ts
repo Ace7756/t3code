@@ -5,6 +5,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { discoverClaudeSkills as discoverSkills } from "./ClaudeSkills.ts";
@@ -813,55 +815,57 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
     }),
   );
 
-  it.effect("rereads skills that ran out of file descriptors without losing precedence", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
-      const plugin = path.join(tempDir, "plugin");
-      const skillsDir = path.join(plugin, "skills");
-      // Both folders are advertised as `plugin:same-name`; the first in sorted order wins.
-      yield* writeSkill(skillsDir, "same-name", "---\ndescription: First.\n---\n");
-      yield* writeSkill(skillsDir, "same.name", "---\ndescription: Second.\n---\n");
-      yield* writeSkill(skillsDir, "exhausted", "# Every read fails");
-      yield* writeSkill(skillsDir, "valid", "# Valid");
+  it.effect.each(["EMFILE", "ENFILE"])(
+    "rereads skills after %s without losing precedence",
+    (code) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+        const plugin = path.join(tempDir, "plugin");
+        const skillsDir = path.join(plugin, "skills");
+        // Both folders are advertised as `plugin:same-name`; the first in sorted order wins.
+        yield* writeSkill(skillsDir, "same-name", "---\ndescription: First.\n---\n");
+        yield* writeSkill(skillsDir, "same.name", "---\ndescription: Second.\n---\n");
+        yield* writeSkill(skillsDir, "exhausted", "# Every read fails");
+        yield* writeSkill(skillsDir, "valid", "# Valid");
 
-      const failuresLeft = new Map([
-        [path.join(skillsDir, "same-name", "SKILL.md"), 1],
-        [path.join(skillsDir, "exhausted", "SKILL.md"), Number.POSITIVE_INFINITY],
-      ]);
-      const skills = yield* discoverClaudeSkills({
-        homePath: path.join(tempDir, "claude-home"),
-        launchArgs: `--plugin-dir ${plugin}`,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          readFileString: (file, encoding) =>
-            Effect.suspend(() => {
-              const left = failuresLeft.get(file) ?? 0;
-              if (left === 0) return fs.readFileString(file, encoding);
-              failuresLeft.set(file, left - 1);
-              return Effect.fail(
-                PlatformError.systemError({
-                  _tag: "Unknown",
-                  module: "FileSystem",
-                  method: "readFile",
-                  pathOrDescriptor: file,
-                  cause: Object.assign(new Error("too many open files"), { code: "EMFILE" }),
-                }),
-              );
-            }),
-        }),
-      );
+        const failuresLeft = new Map([
+          [path.join(skillsDir, "same-name", "SKILL.md"), 1],
+          [path.join(skillsDir, "exhausted", "SKILL.md"), Number.POSITIVE_INFINITY],
+        ]);
+        const skills = yield* discoverClaudeSkills({
+          homePath: path.join(tempDir, "claude-home"),
+          launchArgs: `--plugin-dir ${plugin}`,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (file, encoding) =>
+              Effect.suspend(() => {
+                const left = failuresLeft.get(file) ?? 0;
+                if (left === 0) return fs.readFileString(file, encoding);
+                failuresLeft.set(file, left - 1);
+                return Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "Unknown",
+                    module: "FileSystem",
+                    method: "readFile",
+                    pathOrDescriptor: file,
+                    cause: Object.assign(new Error("too many open files"), { code }),
+                  }),
+                );
+              }),
+          }),
+        );
 
-      assert.deepEqual(
-        skills.map(({ name, description }) => ({ name, description })),
-        [
-          { name: "plugin:same-name", description: "First." },
-          { name: "plugin:valid", description: undefined },
-        ],
-      );
-    }),
+        assert.deepEqual(
+          skills.map(({ name, description }) => ({ name, description })),
+          [
+            { name: "plugin:same-name", description: "First." },
+            { name: "plugin:valid", description: undefined },
+          ],
+        );
+      }),
   );
 
   it.effect("recovers colon-bearing descriptions with invocation metadata intact", () =>
@@ -1074,3 +1078,43 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
     }),
   );
 });
+
+const BROKEN_YAML_PROBE = `
+import * as NodeModule from "node:module";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import { discoverClaudeSkills } from "./src/provider/Drivers/ClaudeSkills.ts";
+
+NodeModule.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "yaml") throw new Error("yaml is unavailable");
+    return nextResolve(specifier, context);
+  },
+});
+const skills = await Effect.runPromise(
+  discoverClaudeSkills({ homePath: process.argv[1] }, undefined, {}).pipe(
+    Effect.provide(NodeServices.layer),
+  ),
+);
+process.stdout.write("RESULT:" + skills.some((skill) => skill.name === "plain-probe"));
+`;
+
+it.live("finds skills without frontmatter when the YAML parser cannot load", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
+    yield* writeSkill(path.join(homePath, "skills"), "plain-probe", "# Plain");
+
+    const stdout = yield* spawner.string(
+      ChildProcess.make(
+        yield* HostProcess.ExecutablePath,
+        ["--input-type=module", "-e", BROKEN_YAML_PROBE, homePath],
+        { cwd: path.resolve(import.meta.dirname, "../../..") },
+      ),
+    );
+
+    assert.include(stdout, "RESULT:true");
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
