@@ -40,11 +40,9 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
   readonly cwd: string | null;
   readonly sessionId: string;
   readonly taskId: string;
-  readonly stop: Deferred.Deferred<void>;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const stoppedBefore = yield* Deferred.isDone(input.stop);
   const outputIn = (project: string) =>
     path.join(input.root, project, input.sessionId, "tasks", `${input.taskId}.output`);
   const exists = (file: string) => fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
@@ -59,8 +57,6 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
     Effect.orElseSucceed(() => []),
   );
   for (const project of projects) {
-    // The tool result waits for this tail and carries the output, so a stop ends the scan.
-    if (!stoppedBefore && (yield* Deferred.isDone(input.stop))) break;
     const candidate = outputIn(project);
     if (yield* exists(candidate)) return Option.some(candidate);
   }

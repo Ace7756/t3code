@@ -105,18 +105,18 @@ describe("tailClaudeTaskOutput", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("scans past a wrong cwd guess, and ends the scan when the command stops", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const { root, tasks, file } = yield* makeTaskFile;
-      yield* fileSystem.makeDirectory(tasks, { recursive: true });
-      yield* fileSystem.writeFileString(file, "done\n");
-      // Stops the command during the given check; null stops it before the tail starts.
-      const run = Effect.fnUntraced(function* (stopAtCheck: number | null) {
+  it.effect(
+    "scans past a wrong cwd guess, and keeps the output when the command stops mid-scan",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { root, tasks, file } = yield* makeTaskFile;
+        yield* fileSystem.makeDirectory(tasks, { recursive: true });
+        yield* fileSystem.writeFileString(file, "done\n");
+        const decoy = path.join(root, "-a-decoy", SESSION_ID, "tasks", `${TASK_ID}.output`);
         const stop = yield* Deferred.make<void>();
-        if (stopAtCheck === null) yield* Deferred.succeed(stop, undefined);
         const chunks: Array<string> = [];
-        let checks = 0;
         yield* tailClaudeTaskOutput({
           root,
           cwd: "/elsewhere",
@@ -127,20 +127,22 @@ describe("tailClaudeTaskOutput", () => {
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fileSystem,
+            readDirectoryEntries: () =>
+              Effect.succeed([
+                { name: "-a-decoy", type: "Directory" },
+                { name: "-private-tmp-project", type: "Directory" },
+              ]),
             exists: (target) =>
-              Effect.suspend(() => {
-                checks += 1;
-                return checks === stopAtCheck
-                  ? Deferred.succeed(stop, undefined).pipe(Effect.as(false))
-                  : fileSystem.exists(target);
-              }),
+              target === decoy
+                ? fileSystem
+                    .exists(target)
+                    .pipe(Effect.tap(() => Deferred.succeed(stop, undefined)))
+                : fileSystem.exists(target),
           }),
         );
-        return { chunks, checks };
-      });
-      assert.deepEqual(yield* run(null), { chunks: ["done\n"], checks: 2 });
-      assert.deepEqual(yield* run(1), { chunks: [], checks: 1 });
-    }).pipe(Effect.provide(NodeServices.layer)),
+        assert.isTrue(yield* Deferred.isDone(stop));
+        assert.deepEqual(chunks, ["done\n"]);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
