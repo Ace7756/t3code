@@ -37,26 +37,28 @@ export function claudeTaskOutputRoot(
 
 const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
   readonly root: string;
+  readonly cwd: string | null;
   readonly sessionId: string;
   readonly taskId: string;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const outputIn = (project: string) =>
+    path.join(input.root, project, input.sessionId, "tasks", `${input.taskId}.output`);
+  const exists = (file: string) => fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false));
+  // Claude Code names the project folder after its real cwd. It shortens names
+  // over 200 characters and appends a hash; only the scan finds those.
+  if (input.cwd !== null) {
+    const expected = outputIn(input.cwd.normalize("NFC").replace(/[^a-zA-Z0-9]/g, "-"));
+    if (yield* exists(expected)) return Option.some(expected);
+  }
   const projects = yield* fileSystem.readDirectoryEntries(input.root).pipe(
     Effect.map(directoryCandidateNames),
     Effect.orElseSucceed(() => []),
   );
   for (const project of projects) {
-    const candidate = path.join(
-      input.root,
-      project,
-      input.sessionId,
-      "tasks",
-      `${input.taskId}.output`,
-    );
-    if (yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
-      return Option.some(candidate);
-    }
+    const candidate = outputIn(project);
+    if (yield* exists(candidate)) return Option.some(candidate);
   }
   return Option.none<string>();
 });
@@ -64,6 +66,8 @@ const locate = Effect.fn("ClaudeTaskOutputTail.locate")(function* (input: {
 /** Complete stop on tool result or turn end, then await the effect; it performs a final read before returning. */
 export const tailClaudeTaskOutput = Effect.fn("ClaudeTaskOutputTail.tail")(function* (input: {
   readonly root: string;
+  /** Claude's working directory with symlinks resolved. */
+  readonly cwd: string | null;
   readonly sessionId: string;
   readonly taskId: string;
   readonly stop: Deferred.Deferred<void>;
